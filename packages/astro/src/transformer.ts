@@ -53,6 +53,12 @@ export class AstroTransformer extends Transformer {
     inCompoundText: boolean = false
     frontMatterStart?: number
 
+    // export reference resolution: exportPath → catalogIndex
+    exportRefs: Map<string, number> = new Map()
+    private _exportBaseName: string | null = null
+    private _exportPropStack: string[] = []
+    private _inExportDecl: boolean = false
+
     mixedVisitor: MixedVisitorAstro
 
     // astro's compiler gives wrong offsets for expressions
@@ -186,7 +192,6 @@ export class AstroTransformer extends Transformer {
 
     visitexpression = (node: ExpressionNode): Message[] => {
         if (!node.children?.length) {
-            // can be undefined!
             return []
         }
         let expr = ''
@@ -202,6 +207,16 @@ export class AstroTransformer extends Transformer {
             const { start, end } = this.getRange(part)
             if (end === -1) console.log(part, node)
             expr += `"${' '.repeat(end - start)}"`
+        }
+        // Resolve export references in template expressions.
+        // Only exact member chains (e.g. nav.title); compound expressions
+        // like nav.title || 'fallback' fall through to the parser.
+        // See the Export reference resolution section above for details.
+        const exprTrimmed = expr.trim()
+        if (this.exportRefs.has(exprTrimmed)) {
+            const index = this.exportRefs.get(exprTrimmed)!
+            this.mstr.update(start + 1, end - 1, `${this.vars().rtTrans}(${index})`)
+            return msgs
         }
         msgs.push(...this._parseAndVisitExpr(expr, start + 1))
         return msgs
@@ -266,6 +281,13 @@ export class AstroTransformer extends Transformer {
                 start += 3
                 expr = expr.slice(3)
             }
+            // Resolve export references in attribute expressions.
+            // Same exact-match limitation as visitexpression above.
+            if (this.exportRefs.has(expr)) {
+                const index = this.exportRefs.get(expr)!
+                this.mstr.update(start, start + expr.length, `${this.vars().rtTrans}(${index})`)
+                return []
+            }
             return this._parseAndVisitExpr(expr, start)
         }
         return []
@@ -299,6 +321,83 @@ export class AstroTransformer extends Transformer {
     }
 
     visitAs = (node: Node | AttributeNode | Estree.AnyNode): Message[] => this.visit(node as Estree.AnyNode)
+
+    // ── Export reference resolution ────────────────────────────────────────
+    //
+    // Astro hoists "export const" to module scope where _w_runtime_ is
+    // undefined, so we cannot mutate export declarations directly. Instead:
+    //
+    //   1. Extract strings into .po catalogs without mutating the export
+    //   2. Record exportPath → catalogIndex (e.g. nav.title → 166)
+    //   3. Substitute {nav.title} → {_w_runtime_(166)} in templates
+    //
+    // Step 3 runs safely in component scope where _w_runtime_ lives.
+    //
+    // Known limitations:
+    //   - Only exact member expressions are matched (nav.title, not
+    //     nav.title || 'fallback'). Complex expressions fall through to
+    //     the normal parser.
+    //   - Strings classified as URLs by the heuristic (starting with /)
+    //     are blocked in script scope and not tracked. URL localization
+    //     continues to use the existing URL handler.
+    //   - visitProperty replicates base class logic rather than calling
+    //     super because the base uses arrow-function class fields, which
+    //     TypeScript does not allow super.x() dispatch on.
+    override visitExportNamedDeclaration = (node: Estree.ExportNamedDeclaration): Message[] => {
+        if (!node.declaration) return []
+        if (node.declaration.type === 'VariableDeclaration') {
+            const firstDecl = node.declaration.declarations[0]
+            if (firstDecl?.id.type === 'Identifier') {
+                this._exportBaseName = firstDecl.id.name
+            }
+        }
+        this._inExportDecl = true
+        this._exportPropStack = []
+        const msgs = this.visit(node.declaration)
+        this._inExportDecl = false
+        this._exportBaseName = null
+        return msgs
+    }
+
+    override visitExportDefaultDeclaration = this.visitExportNamedDeclaration
+
+    override visitProperty = (node: Estree.Property): Message[] => {
+        let propName: string | null = null
+        if (this._inExportDecl) {
+            if (node.key.type === 'Identifier') {
+                propName = node.key.name
+            } else if (node.key.type === 'Literal' && typeof node.key.value === 'string') {
+                propName = node.key.value
+            }
+            if (propName) this._exportPropStack.push(propName)
+        }
+        // replicate base Transformer.visitProperty logic
+        const msgs = this.visit(node.key)
+        if (msgs.length && node.key.type === 'Literal' && typeof node.key.value === 'string' && !node.computed) {
+            this.mstr.appendRight(node.key.start, '[')
+            this.mstr.appendLeft(node.key.end, ']')
+        }
+        msgs.push(...this.visit(node.value))
+        if (propName) this._exportPropStack.pop()
+        return msgs
+    }
+
+    override visitLiteral = (node: Estree.Literal, heuristicDetailsBase?: HeuristicDetailsBase): Message[] => {
+        if (typeof node.value !== 'string') return []
+        const { start, end } = node
+        const [pass, msgInfo] = this.checkHeuristic(node.value, heuristicDetailsBase ?? { scope: 'script' })
+        if (!pass) return []
+        if (this._inExportDecl) {
+            if (this._exportBaseName) {
+                const path = [this._exportBaseName, ...this._exportPropStack].join('.')
+                const index = this.index.get(getKey(msgInfo.msgStr, msgInfo.context))
+                this.exportRefs.set(path, index)
+            }
+            return [msgInfo] // extract for .po, do not mutate export source
+        }
+        this.mstr.update(start, end, this.literalRepl(msgInfo))
+        return [msgInfo]
+    }
 
     transformAs = async (): Promise<TransformOutput> => {
         const { ast } = await parse(this.content)

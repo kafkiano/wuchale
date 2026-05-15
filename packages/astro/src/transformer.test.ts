@@ -211,3 +211,28 @@ test('Nested and mixed', async t => {
         ['Hello and <0>welcome to <0>the app {0}</0></0>!'],
     )
 })
+
+test('Export const strings extracted, template references substituted', async t => {
+    // strings in .po ✓  export code untouched ✓
+    // nav.title → {_w_runtime_(0)} in markup ✓
+    // nav.label → {_w_runtime_(1)} in attribute ✓
+    transformTest(
+        t,
+        await getOutput(astro`
+            ---
+            export const nav = { title: 'Pricing', label: 'Get Started' }
+            ---
+            <span title={nav.label}>{nav.title}</span>
+        `),
+        astro`
+            ---
+            import { _w_load_, _w_load_rx_ } from "./loader.js"
+            import _w_Tx_ from "@wuchale/astro/runtime.js"
+            const _w_runtime_ = _w_load_();
+            export const nav = { title: 'Pricing', label: 'Get Started' }
+            ---
+            <span title={_w_runtime_(1)}>{_w_runtime_(0)}</span>
+        `,
+        ['Pricing', 'Get Started'],
+    )
+})

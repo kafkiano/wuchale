@@ -1,5 +1,17 @@
 # @wuchale/astro
 
+## 0.3.3
+
+### Patch Changes
+
+- Fix `_w_runtime_ is not defined` crash when translatable strings appear inside
+  `export const` declarations in frontmatter. Astro hoists exports to module
+  scope where `_w_runtime_` is undefined, so export values are no longer mutated
+  directly. Instead, the transformer extracts strings into `.po` catalogs and
+  silently substitutes template expressions that reference exported paths
+  (e.g. `{nav.title}` → `{_w_runtime_(166)}`) — which run safely in component
+  scope where the runtime lives.
+
 ## 0.3.2
 
 ### Patch Changes
